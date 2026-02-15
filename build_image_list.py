@@ -1,69 +1,80 @@
-import json
 import os
-import pathlib
-import re
+import json
+from datetime import datetime, timezone
 
 CONFIG_FILE = "config.json"
-INDEX_FILE = "index.html"
+OUTPUT_FILE = "images.json"
 
-def load_config():
-    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+def load_config(path):
+    with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
-def find_images(root, exts, recursive=True):
-    root_path = pathlib.Path(root)
-    found = []
+def is_allowed_extension(filename, extensions):
+    _, ext = os.path.splitext(filename)
+    return ext.lower() in {e.lower() for e in extensions}
+
+def collect_images(root, extensions, recursive):
+    results = []
+
     if recursive:
-        for path in root_path.rglob("*"):
-            if path.is_file() and path.suffix.lower() in exts:
-                found.append(path)
+        walker = os.walk(root)
     else:
-        for path in root_path.iterdir():
-            if path.is_file() and path.suffix.lower() in exts:
-                found.append(path)
-    # Sort by path (and effectively by date if iCloud names encode time)
-    found.sort()
-    return found
+        # Single level: simulate non-recursive walk
+        def one_level(root_dir):
+            yield root_dir, [], os.listdir(root_dir)
+        walker = one_level(root)
 
-def to_file_url(path_obj: pathlib.Path) -> str:
-    # Convert to file:/// URL safe for Windows paths
-    return path_obj.resolve().as_uri()
+    for dirpath, dirnames, filenames in walker:
+        for fname in filenames:
+            if not is_allowed_extension(fname, extensions):
+                continue
 
-def update_index_html(image_urls):
-    with open(INDEX_FILE, "r", encoding="utf-8") as f:
-        html = f.read()
+            full_path = os.path.join(dirpath, fname)
+            try:
+                stat = os.stat(full_path)
+            except OSError:
+                # Skip files we can't stat (permissions, etc.)
+                continue
 
-    # Regex to find "let imageList = [ ... ];"
-    pattern = r"let\s+imageList\s*=\s*\[[\s\S]*?\];"
-    new_list = "let imageList = [\n"
-    for url in image_urls:
-        new_list += f'      "{url}",\n'
-    new_list += "    ];"
+            mtime = stat.st_mtime
+            rel_path = os.path.relpath(full_path, root)
 
-    if not re.search(pattern, html):
-        raise RuntimeError("Could not find 'let imageList = [...]' block in index.html")
+            results.append({
+                "path": rel_path.replace("/", "\\"),
+                "fullPath": full_path,
+                "modifiedTimeEpoch": mtime
+            })
 
-    new_html = re.sub(pattern, new_list, html)
+    # Sort oldest → newest by modified time
+    results.sort(key=lambda x: x["modifiedTimeEpoch"])
 
-    with open(INDEX_FILE, "w", encoding="utf-8") as f:
-        f.write(new_html)
+    # Convert epoch to ISO string
+    for item in results:
+        dt = datetime.fromtimestamp(item["modifiedTimeEpoch"], tz=timezone.utc)
+        item["modifiedTime"] = dt.isoformat()
+        del item["modifiedTimeEpoch"]
 
-    print(f"Updated {INDEX_FILE} with {len(image_urls)} images.")
+    return results
 
 def main():
-    config = load_config()
-    folder = config["icloud_photos_folder"]
-    exts = [e.lower() for e in config.get("include_extensions", [])]
+    config = load_config(CONFIG_FILE)
+
+    root = config["icloud_photos_folder"]
+    extensions = config["include_extensions"]
     recursive = bool(config.get("recursive", True))
 
-    if not os.path.isdir(folder):
-        raise SystemExit(f"Configured folder does not exist: {folder}")
+    images = collect_images(root, extensions, recursive)
 
-    images = find_images(folder, exts, recursive=recursive)
-    if not images:
-        print("No images found; index.html will have an empty imageList.")
-    image_urls = [to_file_url(p) for p in images]
-    update_index_html(image_urls)
+    output = {
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "root": root,
+        "images": images
+    }
+
+    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+        json.dump(output, f, indent=2)
+
+    print(f"Written {len(images)} images to {OUTPUT_FILE}")
 
 if __name__ == "__main__":
     main()
